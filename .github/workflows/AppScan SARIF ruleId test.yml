@@ -6,10 +6,10 @@ name: "AppScan SARIF ruleId test"
 # (per verificare anche il comportamento di GitHub tra branch e PR).
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
+  #push:
+  #  branches: [main]
+  #pull_request:
+   # branches: [main]
 
 jobs:
   appscan:
