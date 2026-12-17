@@ -1,0 +1,129 @@
+name: "AppScan SARIF ruleId test"
+
+# Replica della pipeline SAST di Numia, per verificare se il ruleId
+# del SARIF esportato da AppScan cambia tra una scansione e l'altra.
+# Trigger: manuale (per due run sullo stesso commit), push e pull_request
+# (per verificare anche il comportamento di GitHub tra branch e PR).
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  appscan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    env:
+      SCAN_NAME: ${{ github.event.repository.name }}-${{ github.base_ref || github.ref_name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Stessa versione della Action usata da Numia
+      - name: Run HCL AppScan SAST
+        uses: HCL-TECH-SOFTWARE/appscan-sast-action@v1.0.7
+        with:
+          asoc_key: ${{ secrets.APPSCAN_ASOC_KEY }}
+          asoc_secret: ${{ secrets.APPSCAN_ASOC_SECRET }}
+          application_id: ${{ vars.APPSCAN_APPLICATION_ID }}
+          scan_name: ${{ env.SCAN_NAME }}
+          wait_for_analysis: true
+          failure_threshold: critical
+          service_url: ${{ vars.APPSCAN_SERVICE_URL }}
+
+      # Recupera l'ID della scansione SAST appena fatta (stessa logica di Numia)
+      - name: Resolve scan ID
+        id: discover
+        env:
+          ASOC_KEY: ${{ secrets.APPSCAN_ASOC_KEY }}
+          ASOC_SECRET: ${{ secrets.APPSCAN_ASOC_SECRET }}
+          URL: ${{ vars.APPSCAN_SERVICE_URL }}
+        run: |
+          set -euo pipefail
+          token=$(curl -s -X POST -H 'Content-Type: application/json' -H 'Accept: application/json' \
+            -d "{\"KeyId\":\"$ASOC_KEY\",\"KeySecret\":\"$ASOC_SECRET\"}" \
+            "$URL/api/v4/Account/ApiKeyLogin" | jq -r '.Token // empty')
+          [ -n "$token" ] || { echo "::error::Login AppScan fallito"; exit 1; }
+          echo "::add-mask::$token"
+          echo "TOKEN=$token" >> "$GITHUB_ENV"
+
+          curl -s -G "$URL/api/v4/Scans" \
+            --data-urlencode "\$filter=contains(Name,'${SCAN_NAME}')" \
+            --data-urlencode "\$orderby=CreatedAt desc" \
+            -H 'Accept: application/json' -H "Authorization: Bearer $token" > scans.json
+          sast_id=$(jq -r '[.Items[]? | select(.Technology=="StaticAnalyzer")][0].Id // empty' scans.json)
+          [ -n "$sast_id" ] || { echo "::error::Scansione SAST non trovata"; exit 1; }
+          echo "SAST scan id: $sast_id"
+          echo "sast_id=$sast_id" >> "$GITHUB_OUTPUT"
+
+      # Esporta il SARIF nativo e applica la STESSA normalizzazione jq di Numia
+      # (non tocca il ruleId: e' proprio quello che vogliamo osservare)
+      - name: Get SAST SARIF
+        id: sarif
+        env:
+          URL: ${{ vars.APPSCAN_SERVICE_URL }}
+          SCAN_ID: ${{ steps.discover.outputs.sast_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p sarif
+          rid=$(curl -s -X POST -H 'Content-Type: application/json' -H 'Accept: application/json' \
+            -H "Authorization: Bearer $TOKEN" \
+            -d '{"Configuration":{"Summary":true,"Details":true,"Discussion":true,"Overview":true,"TableOfContent":true,"Articles":true,"History":true,"Coverage":true,"MinimizeDetails":true,"ReportFileType":"SARIF","Title":"","Notes":"","Locale":"en"},"OdataFilter":"","ApplyPolicies":"None"}' \
+            "$URL/api/v4/Reports/Security/Scan/$SCAN_ID" | jq -r '.Id // empty')
+          [ -n "$rid" ] || { echo "::error::Creazione report SARIF fallita"; exit 1; }
+
+          for i in $(seq 1 40); do
+            curl -s -H "Authorization: Bearer $TOKEN" "$URL/api/v4/Reports/$rid/Download" -o sarif/raw.sarif
+            if jq -e '.version and .runs' sarif/raw.sarif >/dev/null 2>&1; then echo "SARIF pronto"; break; fi
+            echo "SARIF in generazione ($i/40)..."; sleep 30
+          done
+          jq -e '.version and .runs' sarif/raw.sarif >/dev/null || { echo "::error::SARIF non disponibile"; exit 1; }
+
+          jq '
+            del(.runs[].results[]?.guid)
+            | (.runs[]?.artifacts[]?.location.uri) |= (if type=="string" then sub("^file:///"; "") else . end)
+          ' sarif/raw.sarif > sarif/appscan-sast.sarif
+          echo "sarif_path=sarif/appscan-sast.sarif" >> "$GITHUB_OUTPUT"
+
+      # Riepilogo leggibile nella pagina della run: confronta a occhio due run
+      - name: Show ruleId summary
+        env:
+          SCAN_ID: ${{ steps.discover.outputs.sast_id }}
+        run: |
+          f=sarif/appscan-sast.sarif
+          {
+            echo "## ruleId nel SARIF (scan $SCAN_ID)"
+            echo "- Regole: $(jq '[.runs[].tool.driver.rules[]?] | length' $f)"
+            echo "- Risultati: $(jq '[.runs[].results[]?] | length' $f)"
+            echo "- ruleId distinti: $(jq -r '.runs[].results[]?.ruleId' $f | sort -u | wc -l)"
+            echo "- partialFingerprints presenti: $(jq '[.runs[].results[]? | select(.partialFingerprints)] | length' $f)"
+            echo ""
+            echo "| ruleId | file | riga |"
+            echo "|---|---|---|"
+            jq -r '.runs[].results[]? | "| \(.ruleId) | \(.locations[0].physicalLocation.artifactLocation.uri // "") | \(.locations[0].physicalLocation.region.startLine // "") |"' $f \
+              | sort -t'|' -k3,3 -k4,4n | head -30
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload SARIF to Code scanning
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: ${{ steps.sarif.outputs.sarif_path }}
+          category: appscan-sast
+
+      - name: Keep SARIF as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: appscan-sarif-${{ github.run_number }}
+          path: sarif/
+
+      - name: Logout
+        if: always()
+        env:
+          URL: ${{ vars.APPSCAN_SERVICE_URL }}
+        run: |
+          [ -n "${TOKEN:-}" ] && curl -s "$URL/api/v4/Account/Logout" -H "Authorization: Bearer $TOKEN" >/dev/null || true
