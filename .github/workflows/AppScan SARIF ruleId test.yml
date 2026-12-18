@@ -1,9 +1,11 @@
 name: "AppScan SARIF ruleId test"
 
-# Replica della pipeline SAST di Numia, per verificare se il ruleId
-# del SARIF esportato da AppScan cambia tra una scansione e l'altra.
-# Trigger: manuale (per due run sullo stesso commit), push e pull_request
-# (per verificare anche il comportamento di GitHub tra branch e PR).
+# Replica della pipeline SAST di Numia.
+# Problema: il SARIF esportato da AppScan usa ruleId "SAxxxxxxxx" che cambiano
+# a ogni scansione, anche sullo stesso commit. GitHub quindi chiude gli alert
+# precedenti come "fixed" e ne apre di nuovi a ogni upload.
+# Correzione: lo step "Normalize ruleId" sostituisce il ruleId con un ID stabile
+# costruito da IssueType + testo della regola, e crea le rules[] per GitHub.
 on:
   workflow_dispatch:
   #push:
@@ -90,6 +92,34 @@ jobs:
           ' sarif/raw.sarif > sarif/appscan-sast.sarif
           echo "sarif_path=sarif/appscan-sast.sarif" >> "$GITHUB_OUTPUT"
 
+      # Rende stabile il ruleId: "SAxxxxxxxx" (variabile) -> "appscan/<issuetype>/<regola>"
+      # Si ferma se il numero di regole distinte cambia (protezione contro collisioni).
+      - name: Normalize ruleId
+        run: |
+          set -euo pipefail
+          f=sarif/appscan-sast.sarif
+          prima=$(jq -r '.runs[].results[]?.ruleId' "$f" | sort -u | wc -l)
+          jq '
+            def slug: ascii_downcase | gsub("[^a-z0-9]+"; "-") | gsub("^-|-$"; "");
+            def stable_id: "appscan/" + ((.properties.IssueType // "unknown") | slug)
+                           + "/" + ((.message.text // "") | slug);
+            .runs |= map(
+              .results |= map(.ruleId = stable_id)
+              | .tool.driver.rules = (
+                  [ .results[] | {
+                      id: .ruleId,
+                      name: (.properties.IssueType // "AppScan"),
+                      shortDescription: { text: (.message.text // .properties.IssueType // .ruleId) },
+                      properties: { tags: (["security"]
+                        + (if .properties.CWE_ID then ["external/cwe/cwe-" + (.properties.CWE_ID|tostring)] else [] end)) }
+                    } ] | unique_by(.id) )
+            )
+          ' "$f" > sarif/tmp.sarif
+          mv sarif/tmp.sarif "$f"
+          dopo=$(jq -r '.runs[].results[]?.ruleId' "$f" | sort -u | wc -l)
+          echo "ruleId distinti: prima $prima, dopo $dopo"
+          [ "$prima" -eq "$dopo" ] || { echo "::error::La normalizzazione ha cambiato il numero di regole ($prima -> $dopo)"; exit 1; }
+
       # Riepilogo leggibile nella pagina della run: confronta a occhio due run
       - name: Show ruleId summary
         env:
@@ -105,7 +135,9 @@ jobs:
             echo ""
             echo "| ruleId | file | riga |"
             echo "|---|---|---|"
-            jq -r '.runs[].results[]? | "| \(.ruleId) | \(.locations[0].physicalLocation.artifactLocation.uri // "") | \(.locations[0].physicalLocation.region.startLine // "") |"' $f \
+            jq -r '.runs[] | .artifacts as $a | .results[]?
+              | (.locations[0].physicalLocation) as $p
+              | "| \(.ruleId) | \($p.artifactLocation.uri // ($a[$p.artifactLocation.index // -1].location.uri // "")) | \($p.region.startLine // "") |"' $f \
               | sort -t'|' -k3,3 -k4,4n | head -30
           } >> "$GITHUB_STEP_SUMMARY"
 
