@@ -161,7 +161,7 @@ jobs:
         run: |
           source .github/appscan/asoc.sh
           asoc_login
-          fid=$(asoc_upload "$RUNNER_TEMP/source.zip")
+          fid=$(asoc_upload "$RUNNER_TEMP/source.zip" SourceCodeArchive)
           body=$(jq -n --arg app "$APP_ID" --arg p "$PRESENCE_ID" --arg u "$TARGET_URL" \
             --arg n "DAST $SCAN_TAG" --arg s "$RAPIDFIX_SCOPE" --arg f "$fid" \
             --arg o "${{ inputs.dast_optimization || 'Fast' }}" \
