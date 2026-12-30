@@ -34,6 +34,11 @@ on:
         type: choice
         options: [AllIssues, NewIssues]
         default: AllIssues
+      login_method:
+        description: "DAST login (userpass uses secrets JUICE_SHOP_USER / JUICE_SHOP_PASSWORD)"
+        type: choice
+        options: [userpass, none]
+        default: userpass
 
 permissions:
   contents: read
@@ -102,6 +107,9 @@ jobs:
       ASOC_SECRET: ${{ secrets.APPSCAN_ASOC_SECRET }}
       NET: appscan-net
       TARGET_URL: http://juice-shop:3000/
+      LOGIN_METHOD: ${{ inputs.login_method || 'userpass' }}
+      LOGIN_USER: ${{ secrets.JUICE_SHOP_USER }}
+      LOGIN_PASSWORD: ${{ secrets.JUICE_SHOP_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
 
@@ -168,9 +176,18 @@ jobs:
             --arg c "Correlation demo, commit ${GITHUB_SHA::7}, run $GITHUB_RUN_ID" \
             '{AppId:$app, ScanName:$n, Execute:true, Personal:false, PresenceId:$p,
               FullyAutomatic:true, Locale:"en-US", Comment:$c,
-              LoginConfigurationType:"None",
               RapidFixIssuesScope:$s, SourceCodeFileIds:[$f],
               ScanConfiguration:{ Target:{StartingUrl:$u}, Tests:{TestOptimizationLevel:$o} }}')
+          # Same approach as appscan-dast-action login_method=userpass:
+          # ScanConfiguration.Login with username and password.
+          if [ "$LOGIN_METHOD" = "userpass" ]; then
+            [ -n "$LOGIN_USER" ] && [ -n "$LOGIN_PASSWORD" ] || { echo "::error::Secrets JUICE_SHOP_USER / JUICE_SHOP_PASSWORD not set"; exit 1; }
+            body=$(jq --arg user "$LOGIN_USER" --arg pw "$LOGIN_PASSWORD" \
+              '.ScanConfiguration.Login = {UserName:$user, Password:$pw}' <<<"$body")
+          else
+            body=$(jq '.LoginConfigurationType = "None"' <<<"$body")
+          fi
+          echo "DAST login method: $LOGIN_METHOD"
           id=$(asoc POST /Scans/Dast "$body" | jq -r '.Id')
           echo "DAST scan: $ASOC_URL/main/myapps/$APP_ID/scans/$id"
           echo "scan_id=$id" >> "$GITHUB_OUTPUT"
