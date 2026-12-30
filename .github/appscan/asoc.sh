@@ -59,8 +59,10 @@ asoc_upload() {
 }
 
 # Latest execution of a scan (JSON object).
+# /Scans/{id}/Executions does not return RapidFixAnalysisStatus, so read
+# LatestExecution from the Scans collection instead.
 asoc_latest_exec() {
-  asoc GET "/Scans/$1/Executions" | jq 'sort_by(.CreatedAt) | last'
+  asoc GET "/Scans?\$filter=Id%20eq%20$1" | jq '.Items[0].LatestExecution'
 }
 
 # Wait until the latest execution of scan $1 is Ready (scan finished).
@@ -88,7 +90,7 @@ asoc_wait_rapidfix() {
     rf=$(asoc_latest_exec "$scan" | jq -r '.RapidFixAnalysisStatus // "None"')
     echo "[$(date -u +%H:%M:%S)] scan $scan: RapidFixAnalysisStatus=$rf" >&2
     case "$rf" in
-      Pending|InProgress|WaitingForOtherTechnology) ;;
+      None|null|Pending|InProgress|WaitingForOtherTechnology) ;;
       *) echo "$rf"; return 0 ;;
     esac
     [ "$waited" -ge "$max" ] && { echo "Timeout"; return 0; }
