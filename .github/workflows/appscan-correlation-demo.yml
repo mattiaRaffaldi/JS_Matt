@@ -28,7 +28,12 @@ on:
         description: "DAST test optimization"
         type: choice
         options: [Fastest, Faster, Fast, NoOptimization]
-        default: Fast
+        default: Fastest
+      dast_threads:
+        description: "DAST scan threads (target runs on the same runner)"
+        type: choice
+        options: ["10", "20", "5"]
+        default: "10"
       rapidfix_scope:
         description: "RapidFix scope on both scans"
         type: choice
@@ -166,18 +171,33 @@ jobs:
 
       - name: Create DAST scan with RapidFix
         id: scan
+        env:
+          # Static content with no server-side logic to test. JS bundles are NOT
+          # excluded: the browser-based explore needs them to render the SPA.
+          EXCLUSIONS: >-
+            [
+              {"Type":"Exclude","IsRegEx":true,"Pattern":".*\\.(png|jpe?g|gif|svg|ico|webp|woff2?|ttf|eot|mp4|mp3|pdf|map)$","Description":"static media"},
+              {"Type":"Exclude","IsRegEx":true,"Pattern":".*/socket\\.io/.*","Description":"websocket polling"},
+              {"Type":"Exclude","IsRegEx":true,"Pattern":".*/assets/i18n/.*","Description":"translation files"},
+              {"Type":"Exclude","IsRegEx":true,"Pattern":".*/(metrics|api-docs)(/.*)?$","Description":"metrics and swagger UI"}
+            ]
         run: |
           source .github/appscan/asoc.sh
           asoc_login
           fid=$(asoc_upload "$RUNNER_TEMP/source.zip" SourceCodeArchive)
           body=$(jq -n --arg app "$APP_ID" --arg p "$PRESENCE_ID" --arg u "$TARGET_URL" \
             --arg n "DAST $SCAN_TAG" --arg s "$RAPIDFIX_SCOPE" --arg f "$fid" \
-            --arg o "${{ inputs.dast_optimization || 'Fast' }}" \
+            --arg o "${{ inputs.dast_optimization || 'Fastest' }}" \
+            --argjson t "${{ inputs.dast_threads || '10' }}" \
+            --argjson excl "$EXCLUSIONS" \
             --arg c "Correlation demo, commit ${GITHUB_SHA::7}, run $GITHUB_RUN_ID" \
             '{AppId:$app, ScanName:$n, Execute:true, Personal:false, PresenceId:$p,
               FullyAutomatic:true, Locale:"en-US", Comment:$c,
               RapidFixIssuesScope:$s, SourceCodeFileIds:[$f],
-              ScanConfiguration:{ Target:{StartingUrl:$u}, Tests:{TestOptimizationLevel:$o} }}')
+              ScanConfiguration:{
+                Target:{ StartingUrl:$u, ExclusionList:$excl },
+                Tests:{ TestOptimizationLevel:$o },
+                Communication:{ ThreadNum:$t, UseAutomaticTimeout:true } }}')
           # Same approach as appscan-dast-action login_method=userpass:
           # ScanConfiguration.Login with username and password.
           if [ "$LOGIN_METHOD" = "userpass" ]; then
