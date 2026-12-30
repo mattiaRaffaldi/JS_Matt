@@ -14,7 +14,7 @@ asoc_login() {
         -H 'Content-Type: application/json' -H 'Accept: application/json' \
         -d "$(jq -n --arg k "$ASOC_KEY" --arg s "$ASOC_SECRET" '{KeyId:$k,KeySecret:$s}')" \
       | jq -r '.Token // empty')
-  [ -n "$t" ] || { echo "::error::AppScan login failed"; return 1; }
+  [ -n "$t" ] || { echo "::error::AppScan login failed" >&2; return 1; }
   echo "::add-mask::$t"
   export ASOC_TOKEN="$t"
 }
@@ -40,12 +40,21 @@ asoc() {
   cat "$out"; rm -f "$out"
 }
 
-# Upload a file, print its FileId.
+# Upload a file, print its FileId. $2 = optional fileType query parameter;
+# ZIP files require it (SourceCodeArchive for DAST RapidFix source archives).
+# Errors go to stderr so they stay visible when the caller captures stdout.
 asoc_upload() {
-  local f=$1 id
-  id=$(curl -sS -X POST "$API/FileUpload" -H "Authorization: Bearer $ASOC_TOKEN" \
-        -F "uploadedFile=@$f" | jq -r '.FileId // empty')
-  [ -n "$id" ] || { echo "::error::Upload of $f failed"; return 1; }
+  local f=$1 type=${2:-} q="" out code id
+  [ -n "$type" ] && q="?fileType=$type"
+  out=$(mktemp)
+  code=$(curl -sS -o "$out" -w '%{http_code}' -X POST "$API/FileUpload$q" \
+          -H "Authorization: Bearer $ASOC_TOKEN" -F "uploadedFile=@$f")
+  id=$(jq -r '.FileId // empty' "$out" 2>/dev/null || true)
+  if [ "$code" -ge 400 ] || [ -z "$id" ]; then
+    echo "::error::Upload of $f failed (HTTP $code)" >&2; cat "$out" >&2; echo >&2; rm -f "$out"; return 1
+  fi
+  rm -f "$out"
+  echo "Uploaded $(basename "$f") -> FileId $id" >&2
   echo "$id"
 }
 
