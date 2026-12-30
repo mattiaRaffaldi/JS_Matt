@@ -1,0 +1,278 @@
+name: "AppScan Correlation Demo"
+
+# SAST + DAST on the same commit, both with RapidFix, so that AppScan on Cloud
+# can run AI-powered DAST/SAST correlation (no IAST agent required).
+#
+# Documented requirements (help.hcl-software.com/appscan/ASoC/results_correlation.html):
+#   - RapidFix analysis completed for both the DAST and the SAST findings
+#   - DAST and SAST scans in supported configurations for the application
+#   - findings pass the candidate checks on issue category and code location
+#
+# Flow:
+#   sast  : SAClientUtil prepare -> IRX upload -> POST /Scans/Sast (RapidFix AllIssues)
+#   dast  : build Juice Shop from this commit -> run it in Docker on the runner
+#           -> ephemeral AppScan Presence on the same Docker network
+#           -> source ZIP upload -> POST /Scans/Dast (SourceCodeFileIds, RapidFix AllIssues)
+#   correlate : wait for RapidFix on both scans -> read /Apps/{id}/CorrelationGroups
+#
+# The runner is GitHub-hosted (ubuntu-latest): a fresh VM per job, destroyed at
+# the end. Juice Shop is never exposed outside the runner.
+#
+# Secrets/vars already used in this repo: APPSCAN_ASOC_KEY, APPSCAN_ASOC_SECRET,
+# APPSCAN_SERVICE_URL. Optional var APPSCAN_CORRELATION_APP_ID overrides the app.
+
+on:
+  workflow_dispatch:
+    inputs:
+      dast_optimization:
+        description: "DAST test optimization"
+        type: choice
+        options: [Fastest, Faster, Fast, NoOptimization]
+        default: Fast
+      rapidfix_scope:
+        description: "RapidFix scope on both scans"
+        type: choice
+        options: [AllIssues, NewIssues]
+        default: AllIssues
+
+permissions:
+  contents: read
+
+env:
+  ASOC_URL: ${{ vars.APPSCAN_SERVICE_URL || 'https://cloud.appscan.com' }}
+  APP_ID: ${{ vars.APPSCAN_CORRELATION_APP_ID || '47406b41-d2cd-40ce-9722-8a861f8ead15' }}
+  SCAN_TAG: corr-${{ github.run_number }}-${{ github.sha }}
+  RAPIDFIX_SCOPE: ${{ inputs.rapidfix_scope || 'AllIssues' }}
+
+jobs:
+  sast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    outputs:
+      scan_id: ${{ steps.scan.outputs.scan_id }}
+    env:
+      ASOC_KEY: ${{ secrets.APPSCAN_ASOC_KEY }}
+      ASOC_SECRET: ${{ secrets.APPSCAN_ASOC_SECRET }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download SAClientUtil
+        run: |
+          source .github/appscan/asoc.sh
+          asoc_login
+          curl -sS -L -o saclient.zip -H "Authorization: Bearer $ASOC_TOKEN" \
+            "$ASOC_URL/api/v4/Tools/SAClientUtilByType?toolType=Linux"
+          mkdir -p "$RUNNER_TEMP/saclient"
+          unzip -q saclient.zip -d "$RUNNER_TEMP/saclient" && rm saclient.zip
+          echo "APPSCAN_BIN=$(dirname "$(find "$RUNNER_TEMP/saclient" -name appscan.sh | head -1)")" >> "$GITHUB_ENV"
+
+      - name: Prepare IRX (source only)
+        run: |
+          "$APPSCAN_BIN/appscan.sh" api_login -u "$ASOC_KEY" -P "$ASOC_SECRET" -url "$ASOC_URL" -persist
+          "$APPSCAN_BIN/appscan.sh" prepare -n "$SCAN_TAG"
+          ls -lh "$SCAN_TAG.irx"
+
+      - name: Create SAST scan with RapidFix
+        id: scan
+        run: |
+          source .github/appscan/asoc.sh
+          asoc_login
+          fid=$(asoc_upload "$SCAN_TAG.irx")
+          body=$(jq -n --arg app "$APP_ID" --arg f "$fid" --arg n "SAST $SCAN_TAG" --arg s "$RAPIDFIX_SCOPE" \
+            --arg c "Correlation demo, commit ${GITHUB_SHA::7}, run $GITHUB_RUN_ID" \
+            '{AppId:$app, ApplicationFileId:$f, ScanName:$n, Execute:true, Personal:false,
+              RapidFixIssuesScope:$s, Comment:$c, Locale:"en-US"}')
+          id=$(asoc POST /Scans/Sast "$body" | jq -r '.Id')
+          echo "SAST scan: $ASOC_URL/main/myapps/$APP_ID/scans/$id"
+          echo "scan_id=$id" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for SAST analysis
+        run: |
+          source .github/appscan/asoc.sh
+          asoc_login
+          asoc_wait_scan "${{ steps.scan.outputs.scan_id }}" 90
+
+  dast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    outputs:
+      scan_id: ${{ steps.scan.outputs.scan_id }}
+    env:
+      ASOC_KEY: ${{ secrets.APPSCAN_ASOC_KEY }}
+      ASOC_SECRET: ${{ secrets.APPSCAN_ASOC_SECRET }}
+      NET: appscan-net
+      TARGET_URL: http://juice-shop:3000/
+    steps:
+      - uses: actions/checkout@v4
+
+      # Source ZIP for RapidFix: same commit that is deployed. Excludes binaries,
+      # images and tests to keep the upload small.
+      - name: Package source for RapidFix
+        run: |
+          zip -qr "$RUNNER_TEMP/source.zip" . \
+            -x '.git/*' 'node_modules/*' 'frontend/node_modules/*' 'screenshots/*' \
+               'frontend/src/assets/*' 'test/*' 'cypress/*' 'vagrant/*' 'terraform/*' \
+               '*.png' '*.jpg' '*.gif' '*.svg' '*.ico' '*.mp4' '*.woff*'
+          ls -lh "$RUNNER_TEMP/source.zip"
+
+      - name: Build and start Juice Shop
+        run: |
+          docker network create "$NET"
+          docker build -t juice-shop:${GITHUB_SHA::7} .
+          docker run -d --name juice-shop --network "$NET" -p 3000:3000 juice-shop:${GITHUB_SHA::7}
+          for i in $(seq 1 60); do
+            curl -sf http://localhost:3000/rest/admin/application-version && { echo; echo "Juice Shop up"; exit 0; }
+            sleep 5
+          done
+          docker logs juice-shop; echo "::error::Juice Shop did not start"; exit 1
+
+      - name: Start ephemeral AppScan Presence
+        run: |
+          source .github/appscan/asoc.sh
+          asoc_login
+          name="GitHub ${GITHUB_REPOSITORY} run ${GITHUB_RUN_ID}"
+          pid=$(asoc POST /Presences "$(jq -n --arg n "$name" '{PresenceName:$n}')" | jq -r '.Id')
+          echo "PRESENCE_ID=$pid" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/presence"
+          curl -sS -o "$RUNNER_TEMP/presence/presence.zip" -H "Authorization: Bearer $ASOC_TOKEN" \
+            "$API/Presences/$pid/Download/linux_x64"
+          cat > "$RUNNER_TEMP/presence/Dockerfile" <<'DOCKER'
+          FROM registry.access.redhat.com/ubi8/ubi-minimal:latest
+          RUN microdnf install -y unzip && microdnf clean all
+          COPY presence.zip /root
+          RUN mkdir /root/presence && unzip -q /root/presence.zip -d /root/presence && chmod +x /root/presence/startPresence.sh
+          ENTRYPOINT ["/root/presence/startPresence.sh"]
+          DOCKER
+          docker build -t appscan-presence "$RUNNER_TEMP/presence"
+          docker run -d --name appscan-presence --network "$NET" appscan-presence
+          for i in $(seq 1 24); do
+            st=$(asoc GET "/Presences?\$filter=Id%20eq%20$pid" | jq -r '.Items[0].Status')
+            echo "Presence status: $st"
+            [ "$st" = "Active" ] && exit 0
+            sleep 5
+          done
+          docker logs appscan-presence; echo "::error::Presence not active"; exit 1
+
+      - name: Check target reachable from Presence network
+        run: docker run --rm --network "$NET" curlimages/curl -sf -o /dev/null -w '%{http_code}\n' "$TARGET_URL"
+
+      - name: Create DAST scan with RapidFix
+        id: scan
+        run: |
+          source .github/appscan/asoc.sh
+          asoc_login
+          fid=$(asoc_upload "$RUNNER_TEMP/source.zip")
+          body=$(jq -n --arg app "$APP_ID" --arg p "$PRESENCE_ID" --arg u "$TARGET_URL" \
+            --arg n "DAST $SCAN_TAG" --arg s "$RAPIDFIX_SCOPE" --arg f "$fid" \
+            --arg o "${{ inputs.dast_optimization || 'Fast' }}" \
+            --arg c "Correlation demo, commit ${GITHUB_SHA::7}, run $GITHUB_RUN_ID" \
+            '{AppId:$app, ScanName:$n, Execute:true, Personal:false, PresenceId:$p,
+              FullyAutomatic:true, Locale:"en-US", Comment:$c,
+              LoginConfigurationType:"None",
+              RapidFixIssuesScope:$s, SourceCodeFileIds:[$f],
+              ScanConfiguration:{ Target:{StartingUrl:$u}, Tests:{TestOptimizationLevel:$o} }}')
+          id=$(asoc POST /Scans/Dast "$body" | jq -r '.Id')
+          echo "DAST scan: $ASOC_URL/main/myapps/$APP_ID/scans/$id"
+          echo "scan_id=$id" >> "$GITHUB_OUTPUT"
+
+      # The Presence and Juice Shop must stay alive until the scan ends.
+      - name: Wait for DAST scan
+        run: |
+          source .github/appscan/asoc.sh
+          asoc_login
+          asoc_wait_scan "${{ steps.scan.outputs.scan_id }}" 320
+
+      - name: Container logs on failure
+        if: failure()
+        run: |
+          docker logs --tail 200 appscan-presence || true
+          docker logs --tail 200 juice-shop || true
+
+      - name: Delete ephemeral Presence
+        if: always() && env.PRESENCE_ID != ''
+        run: |
+          source .github/appscan/asoc.sh
+          asoc_login
+          asoc DELETE "/Presences/$PRESENCE_ID" >/dev/null && echo "Presence $PRESENCE_ID deleted"
+
+  correlate:
+    needs: [sast, dast]
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      ASOC_KEY: ${{ secrets.APPSCAN_ASOC_KEY }}
+      ASOC_SECRET: ${{ secrets.APPSCAN_ASOC_SECRET }}
+      SAST_ID: ${{ needs.sast.outputs.scan_id }}
+      DAST_ID: ${{ needs.dast.outputs.scan_id }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Wait for RapidFix on SAST and DAST
+        run: |
+          source .github/appscan/asoc.sh
+          asoc_login
+          s=$(asoc_wait_rapidfix "$SAST_ID" 120)
+          d=$(asoc_wait_rapidfix "$DAST_ID" 120)
+          echo "RapidFix SAST=$s DAST=$d"
+          echo "RF_SAST=$s" >> "$GITHUB_ENV"; echo "RF_DAST=$d" >> "$GITHUB_ENV"
+          [ "$s" = "CompleteSuccess" ] && [ "$d" = "CompleteSuccess" ] || \
+            echo "::warning::RapidFix did not complete on both scans; AI correlation requires it."
+
+      # Correlation groups are updated asynchronously after RapidFix. Poll for
+      # groups that contain both DAST and SAST findings.
+      - name: Read DAST + SAST correlation groups
+        run: |
+          source .github/appscan/asoc.sh
+          mkdir -p out
+          for i in $(seq 1 12); do
+            asoc_login
+            asoc GET "/Apps/$APP_ID/CorrelationGroups?\$filter=IncludeDast%20eq%20true%20and%20IncludeSast%20eq%20true&\$count=true&\$top=500" > out/correlation-groups.json
+            n=$(jq '.Items | length' out/correlation-groups.json)
+            echo "DAST+SAST correlation groups: $n"
+            [ "$n" -gt 0 ] && break
+            sleep 300
+          done
+          asoc GET "/Apps/$APP_ID/CorrelationGroups?\$count=true&\$top=500" > out/correlation-groups-all.json
+          for g in $(jq -r '.Items[].Id' out/correlation-groups.json); do
+            asoc GET "/Issues/Application/$APP_ID?\$filter=CorrelationGroupId%20eq%20$g&\$select=Id,IssueType,Severity,Status,DiscoveryMethod,Location,SourceFile,Line,Api,FixGroupId,CorrelationGroupId" \
+              > "out/group-$g.json"
+          done
+
+      - name: Summary
+        if: always()
+        run: |
+          f=out/correlation-groups.json
+          {
+            echo "## AppScan correlation, commit ${GITHUB_SHA::7}"
+            echo ""
+            echo "| | Scan | RapidFix |"
+            echo "|---|---|---|"
+            echo "| SAST | [$SAST_ID]($ASOC_URL/main/myapps/$APP_ID/scans/$SAST_ID) | ${RF_SAST:-n/a} |"
+            echo "| DAST | [$DAST_ID]($ASOC_URL/main/myapps/$APP_ID/scans/$DAST_ID) | ${RF_DAST:-n/a} |"
+            echo ""
+            if [ -s "$f" ]; then
+              echo "DAST + SAST correlation groups: **$(jq '.Items | length' $f)** (all groups in app: $(jq '.Items | length' out/correlation-groups-all.json 2>/dev/null || echo n/a))"
+              echo ""
+              echo "| Severity | Issue type | Issues | API / location |"
+              echo "|---|---|---|---|"
+              jq -r '.Items | sort_by(-(.IssuesCount)) | .[] | "| \(.Severity) | \(.IssueType) | \(.IssuesCount) | \(.Api // "") |"' "$f"
+              echo ""
+              for g in out/group-*.json; do
+                [ -e "$g" ] || continue
+                echo "<details><summary>$(basename "$g" .json)</summary>"
+                echo ""
+                echo "| Method | Severity | Location | File:Line |"
+                echo "|---|---|---|---|"
+                jq -r '.Items[] | "| \(.DiscoveryMethod) | \(.Severity) | \(.Location // "" | .[0:80]) | \(.SourceFile // ""):\(.Line // "") |"' "$g"
+                echo "</details>"
+              done
+            else
+              echo "No correlation data retrieved."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: appscan-correlation-${{ github.run_number }}
+          path: out/
